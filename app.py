@@ -5,9 +5,10 @@ import plotly.express as px
 from sqlalchemy import create_engine, text
 from sqlalchemy.engine import URL
 
-# ==============================
+
+# ==========================================
 # KONFIGURASI HALAMAN
-# ==============================
+# ==========================================
 st.set_page_config(
     page_title="Earthquake Monitoring",
     page_icon="🌍",
@@ -15,20 +16,51 @@ st.set_page_config(
 )
 
 st.title("🌍 Global Earthquake Monitoring Dashboard")
+
 st.caption(
     "Pipeline: USGS API → PySpark (Google Colab) → "
     "Supabase PostgreSQL → Streamlit Cloud"
 )
 
 
-# ==============================
-# KONEKSI SUPABASE
-# ==============================
+# ==========================================
+# KONEKSI DATABASE SUPABASE
+# ==========================================
 @st.cache_resource
 def get_engine():
+
+    # Cek konfigurasi Secrets
+    if "database" not in st.secrets:
+        st.error(
+            "Konfigurasi [database] tidak ditemukan! "
+            "Silakan periksa Settings → Secrets di Streamlit Cloud."
+        )
+        st.stop()
+
     cfg = st.secrets["database"]
 
-    connection_url = URL.create(
+    # Cek kelengkapan konfigurasi
+    required_keys = [
+        "user",
+        "password",
+        "host",
+        "port",
+        "dbname"
+    ]
+
+    missing_keys = [
+        key for key in required_keys
+        if key not in cfg
+    ]
+
+    if missing_keys:
+        st.error(
+            f"Konfigurasi database belum lengkap: {missing_keys}"
+        )
+        st.stop()
+
+    # Membuat koneksi PostgreSQL
+    url = URL.create(
         drivername="postgresql+psycopg2",
         username=cfg["user"],
         password=cfg["password"],
@@ -39,20 +71,22 @@ def get_engine():
     )
 
     return create_engine(
-        connection_url,
+        url,
         pool_pre_ping=True
     )
 
 
-# ==============================
-# LOAD DATA
-# ==============================
+# ==========================================
+# LOAD DATA DARI SUPABASE
+# ==========================================
 @st.cache_data(ttl=60)
 def load_data():
+
     engine = get_engine()
 
     with engine.connect() as conn:
 
+        # Mengambil data earthquake_clean
         df_clean = pd.read_sql(
             text("""
                 SELECT *
@@ -62,6 +96,7 @@ def load_data():
             conn
         )
 
+        # Mengambil data earthquake_summary
         df_summary = pd.read_sql(
             text("""
                 SELECT *
@@ -74,27 +109,40 @@ def load_data():
     return df_clean, df_summary
 
 
-# ==============================
+# ==========================================
 # REFRESH DATA
-# ==============================
+# ==========================================
 if st.button("🔄 Refresh Data from Supabase"):
-    st.cache_data.clear()
 
+    st.cache_data.clear()
+    st.rerun()
+
+
+# ==========================================
+# MENAMPILKAN DATA
+# ==========================================
 try:
+
     df_clean, df_summary = load_data()
 
 except Exception as e:
+
     st.error("Gagal mengambil data dari Supabase!")
+
     st.exception(e)
+
     st.stop()
 
 
-# ==============================
+# ==========================================
 # VALIDASI DATA
-# ==============================
+# ==========================================
 if df_clean.empty:
+
     st.warning("Data earthquake masih kosong.")
+
     st.stop()
+
 
 required_columns = [
     "magnitude",
@@ -110,13 +158,17 @@ missing_columns = [
 ]
 
 if missing_columns:
+
     st.error(
         f"Kolom berikut tidak ditemukan: {missing_columns}"
     )
+
     st.stop()
 
 
-# Pastikan data numerik
+# ==========================================
+# MEMBERSIHKAN DATA
+# ==========================================
 df_clean["magnitude"] = pd.to_numeric(
     df_clean["magnitude"],
     errors="coerce"
@@ -138,10 +190,10 @@ df_clean["tsunami"] = pd.to_numeric(
 )
 
 
-# ==============================
+# ==========================================
 # FILTER SIDEBAR
-# ==============================
-st.sidebar.header("Filter Data")
+# ==========================================
+st.sidebar.header("🔎 Filter Data")
 
 min_mag = st.sidebar.slider(
     "Minimum Magnitude",
@@ -155,11 +207,16 @@ search_place = st.sidebar.text_input(
     "Search Location (e.g., Alaska, Japan)"
 )
 
+
+# Filter berdasarkan magnitude
 filtered = df_clean[
     df_clean["magnitude"] >= min_mag
 ].copy()
 
+
+# Filter berdasarkan lokasi
 if search_place:
+
     filtered = filtered[
         filtered["place"].str.contains(
             search_place,
@@ -169,46 +226,58 @@ if search_place:
     ]
 
 
-# ==============================
+# ==========================================
 # METRIK KPI
-# ==============================
+# ==========================================
 st.subheader("📊 Earthquake Statistics")
 
 c1, c2, c3, c4 = st.columns(4)
 
+
+# Total Events
 c1.metric(
     "Total Events",
     len(filtered)
 )
 
+
+# Average Magnitude
 c2.metric(
     "Average Magnitude",
     f"{filtered['magnitude'].mean():.2f}"
-    if not filtered.empty else "0.00"
+    if filtered["magnitude"].notna().any()
+    else "0.00"
 )
 
+
+# Maximum Magnitude
 c3.metric(
     "Max Magnitude",
     f"{filtered['magnitude'].max():.2f}"
-    if not filtered.empty else "0.00"
+    if filtered["magnitude"].notna().any()
+    else "0.00"
 )
 
+
+# Tsunami Alerts
 c4.metric(
     "Tsunami Alerts",
     int(filtered["tsunami"].fillna(0).sum())
 )
 
 
-# ==============================
+# ==========================================
 # GRAFIK DAN PETA
-# ==============================
+# ==========================================
 col_left, col_right = st.columns([1, 1.3])
 
 
-# GRAFIK MAGNITUDE
+# ==========================================
+# GRAFIK MAGNITUDE CATEGORY
+# ==========================================
 with col_left:
 
-    st.subheader("Events by Magnitude Category")
+    st.subheader("📊 Events by Magnitude Category")
 
     if not df_summary.empty:
 
@@ -237,13 +306,19 @@ with col_left:
             )
 
         else:
-            st.warning("Kolom data summary tidak lengkap.")
+
+            st.warning(
+                "Kolom magnitude_category atau total_events tidak ditemukan."
+            )
 
     else:
+
         st.warning("Data summary masih kosong.")
 
 
-# PETA GEMPA
+# ==========================================
+# PETA EPICENTER GEMPA
+# ==========================================
 with col_right:
 
     st.subheader("🌍 Earthquake Epicenter Map")
@@ -266,12 +341,15 @@ with col_right:
         )
 
     else:
-        st.warning("Tidak ada koordinat gempa yang tersedia.")
+
+        st.warning(
+            "Tidak ada koordinat gempa yang tersedia."
+        )
 
 
-# ==============================
-# TABEL DATA
-# ==============================
+# ==========================================
+# TABEL DATA EARTHQUAKE
+# ==========================================
 st.subheader("📋 Cleaned Earthquake Records")
 
 st.dataframe(
@@ -280,6 +358,13 @@ st.dataframe(
     hide_index=True
 )
 
-st.success(
-    f"Berhasil menampilkan {len(filtered)} data earthquake."
+
+# ==========================================
+# FOOTER
+# ==========================================
+st.divider()
+
+st.caption(
+    f"Successfully loaded {len(filtered)} earthquake records "
+    "from Supabase PostgreSQL."
 )
