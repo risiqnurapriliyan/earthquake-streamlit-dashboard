@@ -1,154 +1,370 @@
-import datetime as dt
 
+import streamlit as st
 import pandas as pd
 import plotly.express as px
-import psycopg2
-import streamlit as st
-
-st.set_page_config(page_title="UTC Earthquake Platform", layout="wide")
-
-MAG_ORDER = ["Minor", "Light", "Moderate", "Strong"]
-DEPTH_ORDER = ["Shallow", "Intermediate", "Deep"]
+from sqlalchemy import create_engine, text
+from sqlalchemy.engine import URL
 
 
-@st.cache_data(ttl=300, show_spinner="Mengambil data...")
-def query(sql, params=None):
-    cfg = st.secrets["postgres"]
-    conn = psycopg2.connect(**cfg, sslmode="require", options="-c timezone=UTC")
-    try:
-        with conn.cursor() as cur:
-            cur.execute(sql, params)
-            return pd.DataFrame(cur.fetchall(), columns=[c[0] for c in cur.description])
-    finally:
-        conn.close()
+# ==========================================
+# KONFIGURASI HALAMAN
+# ==========================================
+st.set_page_config(
+    page_title="Earthquake Monitoring",
+    page_icon="🌍",
+    layout="wide"
+)
+
+st.title("🌍 Global Earthquake Monitoring Dashboard")
+
+st.caption(
+    "Pipeline: USGS API → PySpark (Google Colab) → "
+    "Supabase PostgreSQL → Streamlit Cloud"
+)
 
 
-st.title("Time-Windowed Earthquake Dashboard (UTC)")
+# ==========================================
+# KONEKSI DATABASE SUPABASE
+# ==========================================
+@st.cache_resource
+def get_engine():
 
-bounds = query("SELECT min(event_time_utc) lo, max(event_time_utc) hi, count(*) n FROM fact_earthquake").iloc[0]
-if bounds["n"] == 0:
-    st.warning("Database masih kosong. Jalankan notebook ETL terlebih dahulu.")
-    st.stop()
+    # Cek konfigurasi Secrets
+    if "database" not in st.secrets:
+        st.error(
+            "Konfigurasi [database] tidak ditemukan! "
+            "Silakan periksa Settings → Secrets di Streamlit Cloud."
+        )
+        st.stop()
 
-lo = pd.Timestamp(bounds["lo"]).tz_convert("UTC").date()
-hi = pd.Timestamp(bounds["hi"]).tz_convert("UTC").date()
+    cfg = st.secrets["database"]
 
-# ---------- Filter ----------
-sb = st.sidebar
-sb.header("Filter")
-if sb.button("Muat ulang data"):
+    # Cek kelengkapan konfigurasi
+    required_keys = [
+        "user",
+        "password",
+        "host",
+        "port",
+        "dbname"
+    ]
+
+    missing_keys = [
+        key for key in required_keys
+        if key not in cfg
+    ]
+
+    if missing_keys:
+        st.error(
+            f"Konfigurasi database belum lengkap: {missing_keys}"
+        )
+        st.stop()
+
+    # Membuat koneksi PostgreSQL
+    url = URL.create(
+        drivername="postgresql+psycopg2",
+        username=cfg["user"],
+        password=cfg["password"],
+        host=cfg["host"],
+        port=int(cfg["port"]),
+        database=cfg["dbname"],
+        query={"sslmode": "require"}
+    )
+
+    return create_engine(
+        url,
+        pool_pre_ping=True
+    )
+
+
+# ==========================================
+# LOAD DATA DARI SUPABASE
+# ==========================================
+@st.cache_data(ttl=60)
+def load_data():
+
+    engine = get_engine()
+
+    with engine.connect() as conn:
+
+        # Mengambil data earthquake_clean
+        df_clean = pd.read_sql(
+            text("""
+                SELECT *
+                FROM public.earthquakes_clean
+                ORDER BY event_time DESC
+            """),
+            conn
+        )
+
+        # Mengambil data earthquake_summary
+        df_summary = pd.read_sql(
+            text("""
+                SELECT *
+                FROM public.earthquakes_summary
+                ORDER BY total_events DESC
+            """),
+            conn
+        )
+
+    return df_clean, df_summary
+
+
+# ==========================================
+# REFRESH DATA
+# ==========================================
+if st.button("🔄 Refresh Data from Supabase"):
+
     st.cache_data.clear()
     st.rerun()
 
-picked = sb.date_input("Rentang tanggal (UTC)", (lo, hi), min_value=lo, max_value=hi)
-if len(picked) != 2:
-    st.info("Pilih tanggal awal dan akhir.")
-    st.stop()
-t_from, t_to = sb.slider("Jam (UTC): mulai pada tanggal awal, selesai pada tanggal akhir",
-                         0, 24, (0, 24))
 
-start = dt.datetime.combine(picked[0], dt.time(), dt.timezone.utc) + dt.timedelta(hours=t_from)
-end = dt.datetime.combine(picked[1], dt.time(), dt.timezone.utc) + dt.timedelta(hours=t_to)
+# ==========================================
+# MENAMPILKAN DATA
+# ==========================================
+try:
 
-base = query("SELECT * FROM fact_earthquake WHERE event_time_utc >= %s AND event_time_utc < %s "
-             "ORDER BY event_time_utc DESC", (start, end))
-if base.empty:
-    st.warning("Tidak ada event pada rentang ini.")
-    st.stop()
+    df_clean, df_summary = load_data()
 
+except Exception as e:
 
-def multi(label, column, order=None):
-    present = set(base[column])
-    options = [x for x in order if x in present] if order else sorted(present)
-    return sb.multiselect(label, options, placeholder="Semua")
+    st.error("Gagal mengambil data dari Supabase!")
 
+    st.exception(e)
 
-countries = multi("Negara / wilayah", "country")
-regions = multi("Region / negara bagian", "region")
-mag_max = float(max(base["magnitude"].max(), 1))
-dep_max = float(max(base["depth_km"].max(), 1))
-mag_rng = sb.slider("Magnitudo", 0.0, mag_max, (0.0, mag_max))
-dep_rng = sb.slider("Kedalaman (km)", 0.0, dep_max, (0.0, dep_max))
-mag_cat = multi("Kategori magnitudo", "mag_category", MAG_ORDER)
-dep_cat = multi("Kategori kedalaman", "depth_category", DEPTH_ORDER)
-tsunami = sb.selectbox("Flag tsunami", ["Semua", "Ya", "Tidak"])
-alerts = multi("Level alert", "alert")
-types = multi("Tipe event", "event_type")
-
-mask = base["magnitude"].between(*mag_rng) & base["depth_km"].between(*dep_rng)
-for col, chosen in [("country", countries), ("region", regions), ("mag_category", mag_cat),
-                    ("depth_category", dep_cat), ("alert", alerts), ("event_type", types)]:
-    if chosen:
-        mask &= base[col].isin(chosen)
-if tsunami != "Semua":
-    mask &= base["tsunami"] == (1 if tsunami == "Ya" else 0)
-df = base[mask].copy()
-
-# ---------- KPI ----------
-k = st.columns(5)
-k[0].metric("Event terfilter", f"{len(df):,}")
-k[1].metric("Total di database", f"{int(bounds['n']):,}")
-k[2].metric("Magnitudo maks", f"{df['magnitude'].max():.1f}" if len(df) else "-")
-k[3].metric("Rata-rata kedalaman", f"{df['depth_km'].mean():.1f} km" if len(df) else "-")
-k[4].metric("Flag tsunami", int(df["tsunami"].sum()))
-if df.empty:
-    st.warning("Tidak ada event yang cocok dengan filter.")
     st.stop()
 
-tabs = st.tabs(["Tren", "Distribusi", "Geografi", "Insight", "Data", "Warehouse", "Pipeline"])
 
-with tabs[0]:
-    freq = st.radio("Granularitas", ["Harian", "Per jam"], horizontal=True)
-    df["waktu"] = df["event_time_utc"].dt.floor("D" if freq == "Harian" else "h")
-    trend = df.groupby(["waktu", "mag_category"]).size().reset_index(name="jumlah")
-    st.plotly_chart(px.bar(trend, x="waktu", y="jumlah", color="mag_category",
-                           category_orders={"mag_category": MAG_ORDER}))
+# ==========================================
+# VALIDASI DATA
+# ==========================================
+if df_clean.empty:
 
-with tabs[1]:
-    a, b = st.columns(2)
-    a.plotly_chart(px.histogram(df, x="magnitude", nbins=40, title="Distribusi magnitudo"))
-    b.plotly_chart(px.histogram(df, x="depth_km", nbins=40, title="Distribusi kedalaman (km)"))
-    heat = pd.crosstab(df["mag_category"], df["depth_category"]).reindex(
-        index=MAG_ORDER, columns=DEPTH_ORDER, fill_value=0)
-    st.plotly_chart(px.imshow(heat, text_auto=True, title="Magnitudo x kedalaman", aspect="auto"))
+    st.warning("Data earthquake masih kosong.")
 
-with tabs[2]:
-    top = df["country"].value_counts().head(15).rename_axis("country").reset_index(name="jumlah")
-    st.plotly_chart(px.bar(top, x="jumlah", y="country", orientation="h", title="15 wilayah teraktif")
-                    .update_yaxes(categoryorder="total ascending"))
-    fig = px.scatter_map(df, lat="latitude", lon="longitude", color="depth_category",
-                         size=df["magnitude"].clip(lower=0.5), size_max=14, hover_name="place",
-                         hover_data=["magnitude", "depth_km", "event_time_utc"],
-                         category_orders={"depth_category": DEPTH_ORDER},
-                         zoom=0.5, height=600, map_style="open-street-map")
-    st.plotly_chart(fig)
+    st.stop()
 
-with tabs[3]:
-    g = df.groupby("depth_category").agg(
-        event=("event_id", "count"), tsunami_persen=("tsunami", "mean"),
-        rata_significance=("significance", "mean"), rata_magnitudo=("magnitude", "mean"))
-    g["tsunami_persen"] *= 100
-    st.subheader("Kedalaman vs risiko (mengikuti filter)")
-    st.dataframe(g.round(2))
-    st.plotly_chart(px.box(df, x="depth_category", y="significance",
-                           category_orders={"depth_category": DEPTH_ORDER}))
-    st.caption("Korelasi deskriptif, bukan sebab-akibat. Perhatikan jumlah event tiap kelompok.")
 
-with tabs[4]:
-    term = st.text_input("Cari lokasi atau ID event")
-    view = df.drop(columns=["waktu"])
-    if term:
-        view = view[view["place"].fillna("").str.contains(term, case=False, regex=False)
-                    | view["event_id"].str.contains(term, case=False, regex=False)]
-    st.dataframe(view, hide_index=True)
-    st.download_button("Unduh CSV", view.to_csv(index=False), "earthquakes.csv", "text/csv")
+required_columns = [
+    "magnitude",
+    "place",
+    "latitude",
+    "longitude",
+    "tsunami"
+]
 
-with tabs[5]:
-    st.caption("Tabel agregat siap pakai. Hanya mengikuti rentang tanggal, bukan filter lain.")
-    for table in ["summary_magnitude", "summary_depth", "summary_hourly", "summary_country"]:
-        st.subheader(table)
-        st.dataframe(query(f"SELECT * FROM {table} WHERE event_date_utc BETWEEN %s AND %s "
-                           "ORDER BY event_date_utc, 2", (picked[0], picked[1])), hide_index=True)
+missing_columns = [
+    col for col in required_columns
+    if col not in df_clean.columns
+]
 
-with tabs[6]:
-    st.dataframe(query("SELECT * FROM pipeline_run_audit ORDER BY started_at DESC LIMIT 50"), hide_index=True)
+if missing_columns:
+
+    st.error(
+        f"Kolom berikut tidak ditemukan: {missing_columns}"
+    )
+
+    st.stop()
+
+
+# ==========================================
+# MEMBERSIHKAN DATA
+# ==========================================
+df_clean["magnitude"] = pd.to_numeric(
+    df_clean["magnitude"],
+    errors="coerce"
+)
+
+df_clean["latitude"] = pd.to_numeric(
+    df_clean["latitude"],
+    errors="coerce"
+)
+
+df_clean["longitude"] = pd.to_numeric(
+    df_clean["longitude"],
+    errors="coerce"
+)
+
+df_clean["tsunami"] = pd.to_numeric(
+    df_clean["tsunami"],
+    errors="coerce"
+)
+
+
+# ==========================================
+# FILTER SIDEBAR
+# ==========================================
+st.sidebar.header("🔎 Filter Data")
+
+min_mag = st.sidebar.slider(
+    "Minimum Magnitude",
+    min_value=0.0,
+    max_value=8.0,
+    value=2.0,
+    step=0.5
+)
+
+search_place = st.sidebar.text_input(
+    "Search Location (e.g., Alaska, Japan)"
+)
+
+
+# Filter berdasarkan magnitude
+filtered = df_clean[
+    df_clean["magnitude"] >= min_mag
+].copy()
+
+
+# Filter berdasarkan lokasi
+if search_place:
+
+    filtered = filtered[
+        filtered["place"].str.contains(
+            search_place,
+            case=False,
+            na=False
+        )
+    ]
+
+
+# ==========================================
+# METRIK KPI
+# ==========================================
+st.subheader("📊 Earthquake Statistics")
+
+c1, c2, c3, c4 = st.columns(4)
+
+
+# Total Events
+c1.metric(
+    "Total Events",
+    len(filtered)
+)
+
+
+# Average Magnitude
+c2.metric(
+    "Average Magnitude",
+    f"{filtered['magnitude'].mean():.2f}"
+    if filtered["magnitude"].notna().any()
+    else "0.00"
+)
+
+
+# Maximum Magnitude
+c3.metric(
+    "Max Magnitude",
+    f"{filtered['magnitude'].max():.2f}"
+    if filtered["magnitude"].notna().any()
+    else "0.00"
+)
+
+
+# Tsunami Alerts
+c4.metric(
+    "Tsunami Alerts",
+    int(filtered["tsunami"].fillna(0).sum())
+)
+
+
+# ==========================================
+# GRAFIK DAN PETA
+# ==========================================
+col_left, col_right = st.columns([1, 1.3])
+
+
+# ==========================================
+# GRAFIK MAGNITUDE CATEGORY
+# ==========================================
+with col_left:
+
+    st.subheader("📊 Events by Magnitude Category")
+
+    if not df_summary.empty:
+
+        summary_columns = [
+            "magnitude_category",
+            "total_events"
+        ]
+
+        if all(
+            col in df_summary.columns
+            for col in summary_columns
+        ):
+
+            fig_bar = px.bar(
+                df_summary,
+                x="magnitude_category",
+                y="total_events",
+                color="magnitude_category",
+                text="total_events",
+                title="Earthquake Magnitude Distribution"
+            )
+
+            st.plotly_chart(
+                fig_bar,
+                use_container_width=True
+            )
+
+        else:
+
+            st.warning(
+                "Kolom magnitude_category atau total_events tidak ditemukan."
+            )
+
+    else:
+
+        st.warning("Data summary masih kosong.")
+
+
+# ==========================================
+# PETA EPICENTER GEMPA
+# ==========================================
+with col_right:
+
+    st.subheader("🌍 Earthquake Epicenter Map")
+
+    map_data = filtered.dropna(
+        subset=["latitude", "longitude"]
+    ).copy()
+
+    if not map_data.empty:
+
+        st.map(
+            map_data.rename(
+                columns={
+                    "latitude": "lat",
+                    "longitude": "lon"
+                }
+            ),
+            latitude="lat",
+            longitude="lon"
+        )
+
+    else:
+
+        st.warning(
+            "Tidak ada koordinat gempa yang tersedia."
+        )
+
+
+# ==========================================
+# TABEL DATA EARTHQUAKE
+# ==========================================
+st.subheader("📋 Cleaned Earthquake Records")
+
+st.dataframe(
+    filtered,
+    use_container_width=True,
+    hide_index=True
+)
+
+
+# ==========================================
+# FOOTER
+# ==========================================
+st.divider()
+
+st.caption(
+    f"Successfully loaded {len(filtered)} earthquake records "
+    "from Supabase PostgreSQL."
+)
